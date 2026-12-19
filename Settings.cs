@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Windows.Forms;
 using ExileCore2.Shared.Attributes;
 using ExileCore2.Shared.Interfaces;
 using ExileCore2.Shared.Nodes;
@@ -18,13 +19,13 @@ namespace RitualHelper
         [Menu("Cancel With Right Mouse Button", "Cancel operation on manual right-click")]
         public ToggleNode CancelWithRightClick { get; set; } = new(true);
 
-        [Menu("Defer existing items", "Defer items that are already deferred")]
+        [Menu("Defer existing items", "Defer every item deferred in an earlier ritual, even if it matches no rule")]
         public ToggleNode DeferExistingItems { get; set; } = new(true);
 
-        [Menu("Auto Confirm", "Automatically click confirm button after deferring")]
+        [Menu("Auto Confirm", "Click 'defer item' to commit the selection; when off, defer mode stays open for review")]
         public ToggleNode AutoConfirm { get; set; } = new(false);
 
-        [Menu("Auto Pickup", "Automatically ctrl+click deferred items after confirming (requires Auto Confirm)")]
+        [Menu("Auto Pickup", "After confirming, ctrl+click wanted items that could not be deferred (requires Auto Confirm)")]
         public ToggleNode AutoPickup { get; set; } = new(false);
 
         [Menu("Auto Reroll", "Automatically click reroll button after confirm/pickup (requires Auto Confirm)")]
@@ -65,6 +66,9 @@ namespace RitualHelper
         public ToggleNode IncludeUniqueWeapons { get; set; } = new(true);
 
         public RangeNode<float> MinUniqueWeaponsValue { get; set; } = new(5.0f, 0.01f, 500f);
+
+        [Menu("Quick Edit Hotkey", "Hover an item in the ritual window and press to add it to, edit or remove it from the defer list")]
+        public HotkeyNodeV2 QuickEditHotkey { get; set; } = new(Keys.F2);
 
         [Menu("Draw Debug Overlay", "Draw ritual item debug rectangles and labels")]
         public ToggleNode DrawDebugOverlay { get; set; } = new(false);

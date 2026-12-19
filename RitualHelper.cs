@@ -1,10 +1,9 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Numerics;
-using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -12,10 +11,13 @@ using ExileCore2;
 using ExileCore2.Shared;
 using ExileCore2.PoEMemory;
 using ExileCore2.PoEMemory.Components;
+using ExileCore2.PoEMemory.Elements;
+using ExileCore2.PoEMemory.Elements.InventoryElements;
 using ExileCore2.PoEMemory.MemoryObjects;
 using ExileCore2.PoEMemory.Models;
 using ImGuiNET;
 using ExileCore2.Shared.Enums;
+using ExileCore2.Shared.Nodes;
 
 namespace RitualHelper
 {
@@ -25,23 +27,29 @@ namespace RitualHelper
         private const float DebugBorderThickness = 2f;
         private const float ButtonSize = 37f;
         private const int StartActionDelayMs = 100;
+        private const int StateChangeTimeoutMs = 1000;
         private const string ImageName = "pick.png";
-        
+        private const int ExistingItemPriority = 0; // below every rule priority (1-10)
+
         private static readonly Random StaticRandom = new();
         private readonly ConcurrentDictionary<RectangleF, bool?> _mouseStateForRect = new();
         private NinjaPricerBridgeService? _apiService;
         private Vector2? _originalMousePosition;
         private Func<Entity, double>? _getNinjaEntityValue;
         private Func<BaseItemType, double>? _getNinjaBaseItemTypeValue;
-        private readonly List<Element> _deferredItems = new();
         private Dictionary<string, List<string>>? _uniqueArtMapping;
         private int _isDeferRunning;
         private DateTime _nextPluginBridgeRetryAt = DateTime.MinValue;
         private bool _hasLoggedMissingPluginBridge;
+        private readonly QuickEditPopup _quickEdit = new();
 
-        private bool MoveCancellationRequested => 
+        // an item in the ritual window that matches a defer rule (manual or automatic pricing)
+        private sealed record WantedItem(int Version, string Name, int Priority);
+
+        private bool MoveCancellationRequested =>
             Settings.CancelWithRightClick && (Control.MouseButtons & MouseButtons.Right) != 0;
 
+        private RitualWindow? RitualWindow => GameController.IngameState.IngameUi.RitualWindow;
 
         public override bool Initialise()
         {
@@ -49,10 +57,10 @@ namespace RitualHelper
             {
                 var imagePath = Path.Combine(DirectoryFullName, "images\\pick.png").Replace('\\', '/');
                 Graphics.InitImage(imagePath, false);
-                
+
                 // ensure all defer items are properly loaded into memory
                 EnsureDeferItemsLoaded();
-                
+
                 return true;
             }
             catch (Exception ex)
@@ -68,10 +76,10 @@ namespace RitualHelper
             DrawGeneralSettings();
 
             DrawUniqueCategorySettingsTable();
-            
+
             ImGui.Separator();
             ImGui.Text("Defer Items");
-            
+
             // defer group settings
             Settings.DeferGroup.DrawSettings();
         }
@@ -82,11 +90,21 @@ namespace RitualHelper
             DrawIntSliderSetting("Action Delay (ms)", Settings.ActionDelay);
             DrawIntSliderSetting("Random Delay (ms)", Settings.RandomDelay);
             DrawToggleSetting("Cancel With Right Mouse Button", Settings.CancelWithRightClick);
-            DrawToggleSetting("Defer existing items", Settings.DeferExistingItems);
-            DrawToggleSetting("Auto Confirm", Settings.AutoConfirm);
-            DrawToggleSetting("Auto Pickup", Settings.AutoPickup);
-            DrawToggleSetting("Auto Reroll", Settings.AutoReroll);
+            DrawToggleSetting("Defer existing items", Settings.DeferExistingItems,
+                "Defer every item that was deferred in an earlier ritual, even if it matches no rule (ranked below all rules)");
+            DrawToggleSetting("Auto Confirm", Settings.AutoConfirm,
+                "Click 'defer item' to commit the selection. When off, items are only selected and defer mode stays open for review");
+            DrawToggleSetting("Auto Pickup", Settings.AutoPickup,
+                "After confirming, ctrl+click wanted items that could not be deferred (requires Auto Confirm)");
+            DrawToggleSetting("Auto Reroll", Settings.AutoReroll,
+                "Click reroll after confirm/pickup (requires Auto Confirm)");
             DrawToggleSetting("Draw Debug Overlay", Settings.DrawDebugOverlay);
+
+            DrawHotkeySetting("Quick Edit Hotkey", Settings.QuickEditHotkey);
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.SetTooltip("Hover an item in the ritual window and press to add it to, edit or remove it from the defer list");
+            }
         }
 
         private void DrawUniqueCategorySettingsTable()
@@ -149,13 +167,47 @@ namespace RitualHelper
             }
         }
 
-        private static void DrawToggleSetting(string label, ExileCore2.Shared.Nodes.ToggleNode node)
+        private static void DrawToggleSetting(string label, ExileCore2.Shared.Nodes.ToggleNode node, string? tooltip = null)
         {
             var value = node.Value;
             if (ImGui.Checkbox(label, ref value))
             {
                 node.Value = value;
             }
+
+            if (tooltip != null && ImGui.IsItemHovered())
+            {
+                ImGui.SetTooltip(tooltip);
+            }
+        }
+
+        private static void DrawHotkeySetting(string label, HotkeyNodeV2 node)
+        {
+            var key = FormatHotkey(node);
+            node.DrawPickerButton(key == null ? $"{label}###{label}" : $"{label} [{key}]###{label}");
+        }
+
+        private static string? FormatHotkey(HotkeyNodeV2 node)
+        {
+            var value = node.Value;
+            if (value == null)
+            {
+                return null;
+            }
+
+            if (value.Key != Keys.None)
+            {
+                return value.Key.ToString();
+            }
+
+            if (value.ControllerKey != HotkeyNodeV2.ControllerKey.None)
+            {
+                return value.ControllerModifierKey != HotkeyNodeV2.ControllerKey.None
+                    ? $"{value.ControllerModifierKey}+{value.ControllerKey}"
+                    : value.ControllerKey.ToString();
+            }
+
+            return null;
         }
 
         private static void DrawIntSliderSetting(string label, ExileCore2.Shared.Nodes.RangeNode<int> node)
@@ -167,52 +219,127 @@ namespace RitualHelper
             }
         }
 
-        private static void DrawFloatSliderSetting(string label, ExileCore2.Shared.Nodes.RangeNode<float> node)
-        {
-            var value = node.Value;
-            if (ImGui.SliderFloat(label, ref value, node.Min, node.Max, "%.2f"))
-            {
-                node.Value = value;
-            }
-        }
-
         public override void Render()
         {
             if (!Settings.Enable) return;
 
-            var ritualPanel = GameController.IngameState.IngameUi.RitualWindow;
-            if (ritualPanel?.IsVisible != true) {
+            var ritualWindow = RitualWindow;
+            if (ritualWindow?.IsVisible != true)
+            {
+                _quickEdit.Close();
                 return;
             }
 
             if (Settings.DrawDebugOverlay.Value)
             {
-                DrawRitualItemDebugOverlays();
+                DrawRitualItemDebugOverlays(ritualWindow);
             }
 
-            RectangleF buttonRect;
-            var rerollElement = GetRerollElement();
-            if (rerollElement != null)
-            {
-                var rerollRect = rerollElement.GetClientRectCache;
-                var rerollPos = rerollRect.TopLeft + GameController.Window.GetWindowRectangleTimeCache.TopLeft;
-                var buttonY = rerollPos.Y + Math.Max(0, (rerollRect.Height - ButtonSize) / 2f);
-                buttonRect = new RectangleF(
-                    rerollPos.X - ButtonOffset - ButtonSize,
-                    buttonY,
-                    ButtonSize,
-                    ButtonSize);
-            }
-            else
+            HandleQuickEdit(ritualWindow);
+
+            var rerollElement = ritualWindow.RerollButton;
+            if (rerollElement?.IsVisible != true)
             {
                 return;
             }
-            
+
+            var rerollRect = rerollElement.GetClientRectCache;
+            var rerollPos = rerollRect.TopLeft + GameController.Window.GetWindowRectangleTimeCache.TopLeft;
+            var buttonY = rerollPos.Y + Math.Max(0, (rerollRect.Height - ButtonSize) / 2f);
+            var buttonRect = new RectangleF(
+                rerollPos.X - ButtonOffset - ButtonSize,
+                buttonY,
+                ButtonSize,
+                ButtonSize);
+
             Graphics.DrawImage(ImageName, buttonRect);
 
             if (IsButtonPressed(buttonRect))
             {
                 _ = StartDeferAsync();
+            }
+        }
+
+        private void HandleQuickEdit(RitualWindow ritualWindow)
+        {
+            if (Settings.QuickEditHotkey.PressedOnce() && Volatile.Read(ref _isDeferRunning) == 0)
+            {
+                TryOpenQuickEdit(ritualWindow);
+            }
+
+            if (!_quickEdit.IsOpen)
+            {
+                return;
+            }
+
+            // mark the item the popup belongs to
+            var element = FindItemElement(_quickEdit.ItemVersion);
+            if (element == null)
+            {
+                // bought, or the window was rerolled
+                _quickEdit.Close();
+                return;
+            }
+
+            var windowOffset = GameController.Window.GetWindowRectangleTimeCache.TopLeft;
+            var rect = element.GetClientRectCache;
+            ImGui.GetForegroundDrawList().AddRect(
+                rect.TopLeft + windowOffset,
+                rect.BottomRight + windowOffset,
+                ImGui.ColorConvertFloat4ToU32(new Vector4(0.3f, 0.8f, 1f, 1f)),
+                0f,
+                DebugBorderThickness,
+                ImDrawFlags.None);
+
+            _quickEdit.Draw(Settings.DeferGroup);
+        }
+
+        private void TryOpenQuickEdit(RitualWindow ritualWindow)
+        {
+            var windowOffset = GameController.Window.GetWindowRectangleTimeCache.TopLeft;
+            var cursor = Input.MousePosition;
+            var relativeCursor = new Vector2(cursor.X - windowOffset.X, cursor.Y - windowOffset.Y);
+
+            var element = ritualWindow.Items?.FirstOrDefault(item =>
+                item?.Item != null && item.GetClientRectCache.Contains(relativeCursor));
+            if (element == null)
+            {
+                return;
+            }
+
+            try
+            {
+                var baseItemType = GameController.Files.BaseItemTypes.Translate(element.Item.Metadata);
+                var itemName = GetItemMatchName(element.Item, baseItemType?.BaseName ?? element.Item.Metadata);
+                var stackSize = element.Item.GetComponent<Stack>()?.Size ?? 1;
+
+                var serverItem = GetServerItemsByVersion().GetValueOrDefault(element.ItemVersion);
+                var stateLabel = serverItem?.State switch
+                {
+                    RitualServerDataItemState.Deferred => "deferred this ritual",
+                    RitualServerDataItemState.DeferredBefore => "deferred before",
+                    RitualServerDataItemState.DeferredLastChance => "last chance to defer",
+                    _ => null
+                };
+
+                // what the price rules would do with it if it stays out of the list
+                string? autoMatchLabel = null;
+                if (Settings.HasAnyAutomaticPricingRuleEnabled() && EnsureApiServiceAvailable())
+                {
+                    var autoMatch = FindMatchingRuleCached(element.Item, Array.Empty<DeferItem>(), true, out _, out _);
+                    if (autoMatch != null)
+                    {
+                        autoMatchLabel = $"deferred by price rules (p{autoMatch.Priority})";
+                    }
+                }
+
+                var rect = element.GetClientRectCache;
+                var position = new Vector2(rect.Right + windowOffset.X + 8f, rect.Top + windowOffset.Y);
+                _quickEdit.Open(Settings.DeferGroup, element.ItemVersion, itemName, stackSize, stateLabel, autoMatchLabel, position);
+            }
+            catch (Exception ex)
+            {
+                LogError($"error opening quick edit: {ex.Message}");
             }
         }
 
@@ -242,103 +369,299 @@ namespace RitualHelper
             }
         }
 
-        private void DrawRitualItemDebugOverlays()
-        {
-            var ritualWindow = GameController.IngameState.IngameUi.RitualWindow;
-            if (ritualWindow?.Items == null) return;
+        #region ritual server state
 
-            var activeItems = Settings.DeferGroup.GetActiveItems().ToList();
-            var windowOffset = GameController.Window.GetWindowRectangleTimeCache.TopLeft;
-            var drawList = ImGui.GetForegroundDrawList();
+        // The ritual window's UI elements do not reliably show whether an item is deferred: every item carries a
+        // SavedShopItemIcon child plus a varying number of frame overlays. The authoritative state lives in
+        // ServerData.RitualState.Items, joined to the UI element by NormalInventoryItem.ItemVersion == Version.
+        //   Available          - new this ritual
+        //   Deferred           - deferred during this ritual (cannot be bought now)
+        //   DeferredBefore     - deferred in an earlier ritual; can be bought, re-deferring may fail ("too cheap")
+        //   DeferredLastChance - deferred before, then not re-deferred in recent rounds (e.g. not enough tribute);
+        //                        if it is not deferred this time it will not reappear again, so it goes first among
+        //                        items of equal priority
+        private Dictionary<int, RitualServerDataItem> GetServerItemsByVersion()
+        {
+            var result = new Dictionary<int, RitualServerDataItem>();
+            var items = GameController.IngameState.ServerData?.RitualState?.Items;
+            if (items == null)
+            {
+                return result;
+            }
+
+            foreach (var item in items)
+            {
+                if (item != null)
+                {
+                    result.TryAdd(item.Version, item);
+                }
+            }
+
+            return result;
+        }
+
+        private NormalInventoryItem? FindItemElement(int version)
+        {
+            return RitualWindow?.Items?.FirstOrDefault(item => item != null && item.ItemVersion == version);
+        }
+
+        private int GetTribute()
+        {
+            return GameController.IngameState.ServerData?.RitualState?.Tribute ?? 0;
+        }
+
+        private bool ShouldDeferItem(RitualServerDataItem? serverItem)
+        {
+            // no server data: fall back to treating the item as new
+            if (serverItem == null)
+            {
+                return true;
+            }
+
+            if (serverItem.IsSelected)
+            {
+                // already selected for deferring: clicking again would deselect it
+                return false;
+            }
+
+            return serverItem.State != RitualServerDataItemState.Deferred;
+        }
+
+        private static bool IsLastChance(RitualServerDataItem? serverItem)
+        {
+            return serverItem?.State == RitualServerDataItemState.DeferredLastChance;
+        }
+
+        private static bool IsExisting(RitualServerDataItem? serverItem)
+        {
+            return serverItem?.State is RitualServerDataItemState.DeferredBefore or RitualServerDataItemState.DeferredLastChance;
+        }
+
+        // 'Defer existing items': every item deferred in an earlier ritual is wanted, whether or not it matches a
+        // rule. Items that match no rule rank below all rules.
+        private void AddExistingItems(List<WantedItem> wantedItems)
+        {
+            if (!Settings.DeferExistingItems.Value)
+            {
+                return;
+            }
+
+            var serverItems = GetServerItemsByVersion();
+            var wantedVersions = wantedItems.Select(item => item.Version).ToHashSet();
+            var elements = RitualWindow?.Items?.ToList();
+            if (elements == null) return;
+
+            foreach (var element in elements)
+            {
+                if (element?.Item == null || wantedVersions.Contains(element.ItemVersion)) continue;
+                if (!IsExisting(serverItems.GetValueOrDefault(element.ItemVersion))) continue;
+
+                var baseName = GameController.Files.BaseItemTypes.Translate(element.Item.Metadata)?.BaseName ?? element.Item.Metadata;
+                wantedItems.Add(new WantedItem(element.ItemVersion, GetItemMatchName(element.Item, baseName), ExistingItemPriority));
+            }
+        }
+
+        #endregion
+
+        #region item matching
+
+        private DeferItem? FindMatchingRuleCached(Entity item, IReadOnlyList<DeferItem> activeItems, bool includeValuableUnlisted,
+            out string itemMatchName, out string? status)
+        {
+            itemMatchName = string.Empty;
+            status = null;
+
+            var baseItemType = GameController.Files.BaseItemTypes.Translate(item.Metadata);
+            if (baseItemType == null)
+            {
+                status = "unknown base";
+                return null;
+            }
+
+            itemMatchName = GetItemMatchName(item, baseItemType.BaseName);
+            var stackSize = item.GetComponent<Stack>()?.Size ?? 1;
+            var matchName = itemMatchName;
+            var matchingRules = activeItems
+                .Where(rule => rule.Enabled &&
+                               !string.IsNullOrEmpty(rule.Name) &&
+                               matchName.Contains(rule.Name, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            var matchingItem = matchingRules.FirstOrDefault(rule => stackSize >= rule.MinStackSize);
+            if (matchingItem != null)
+            {
+                return matchingItem;
+            }
+
+            if (matchingRules.Any())
+            {
+                status = $"stack {stackSize}/{matchingRules.Min(rule => rule.MinStackSize)}";
+                return null;
+            }
+
+            if (!includeValuableUnlisted || _apiService == null)
+            {
+                return null;
+            }
+
+            var minCurrencyValue = Settings.TryGetStackableCategoryThreshold("currency", out var currencyValue) ? currencyValue : (decimal?)null;
+            var minRitualValue = Settings.TryGetStackableCategoryThreshold("ritual", out var ritualValue) ? ritualValue : (decimal?)null;
+            return _apiService.TryGetFallbackDeferItemCached(
+                item,
+                baseItemType,
+                itemMatchName,
+                stackSize,
+                minCurrencyValue,
+                minRitualValue,
+                Settings.GetEnabledUniqueCategoryThresholds());
+        }
+
+        private async Task<List<WantedItem>> CollectWantedItemsAsync()
+        {
+            var result = new List<WantedItem>();
+            var activeItems = Settings.DeferGroup.GetActiveItems();
             var includeValuableUnlisted =
                 Settings.HasAnyAutomaticPricingRuleEnabled() &&
                 EnsureApiServiceAvailable();
+            if (!activeItems.Any() && !includeValuableUnlisted) return result;
 
-            foreach (var element in ritualWindow.Items)
+            var uniqueCategoryThresholds = Settings.GetEnabledUniqueCategoryThresholds();
+            var minCurrencyValue = Settings.TryGetStackableCategoryThreshold("currency", out var currencyValue) ? currencyValue : (decimal?)null;
+            var minRitualValue = Settings.TryGetStackableCategoryThreshold("ritual", out var ritualValue) ? ritualValue : (decimal?)null;
+
+            var elements = RitualWindow?.Items?.ToList();
+            if (elements == null) return result;
+
+            foreach (var element in elements)
             {
-                if (element == null)
-                {
-                    continue;
-                }
-
-                var ritualElement = element;
+                if (MoveCancellationRequested) break;
+                if (element?.Item == null) continue;
 
                 try
                 {
-                    var status = "ignore";
-                    var color = new Vector4(0.6f, 0.6f, 0.6f, 1f);
-
-                    var baseItemType = GameController.Files.BaseItemTypes.Translate(ritualElement.Item.Metadata);
+                    var baseItemType = GameController.Files.BaseItemTypes.Translate(element.Item.Metadata);
                     if (baseItemType == null)
                     {
-                        status = "unknown base";
-                        color = new Vector4(1f, 0.2f, 0.2f, 1f);
-
-                        var unknownRect = ritualElement.GetClientRectCache;
-                        var unknownTopLeft = unknownRect.TopLeft + windowOffset;
-                        var unknownBottomRight = unknownRect.BottomRight + windowOffset;
-                        var unknownColor = ImGui.ColorConvertFloat4ToU32(color);
-                        drawList.AddRect(unknownTopLeft, unknownBottomRight, unknownColor, 0f, ImDrawFlags.None, DebugBorderThickness);
-                        drawList.AddText(new Vector2(unknownTopLeft.X, unknownTopLeft.Y - 16f), unknownColor, status);
+                        LogError($"unable to resolve base item type for metadata '{element.Item.Metadata}'");
                         continue;
                     }
 
-                    var itemMatchName = GetItemMatchName(ritualElement.Item, baseItemType.BaseName);
-                    var stackSize = ritualElement.Item.GetComponent<Stack>()?.Size ?? 1;
-                    var matchingRules = activeItems
-                        .Where(item => item.Enabled &&
-                                       !string.IsNullOrEmpty(item.Name) &&
-                                       itemMatchName.Contains(item.Name, StringComparison.OrdinalIgnoreCase))
-                        .ToList();
+                    var itemMatchName = GetItemMatchName(element.Item, baseItemType.BaseName);
+                    var stackSize = element.Item.GetComponent<Stack>()?.Size ?? 1;
 
-                    var matchingItem = matchingRules.FirstOrDefault(item => stackSize >= item.MinStackSize);
-                    var isAlreadyDeferred = ritualElement.Children?.Count >= 3;
-
-                    if (matchingItem != null)
+                    var matchingItem = activeItems.FirstOrDefault(item => item.ShouldDefer(itemMatchName, stackSize));
+                    if (matchingItem == null && includeValuableUnlisted && _apiService != null)
                     {
-                        if (isAlreadyDeferred && !Settings.DeferExistingItems)
-                        {
-                            status = $"skip existing p{matchingItem.Priority}";
-                            color = new Vector4(1f, 0.5f, 0.1f, 1f);
-                        }
-                        else
-                        {
-                            status = $"defer p{matchingItem.Priority}";
-                            color = new Vector4(0.2f, 1f, 0.2f, 1f);
-                        }
-                    }
-                    else if (matchingRules.Any())
-                    {
-                        var minRequiredStack = matchingRules.Min(item => item.MinStackSize);
-                        status = $"stack {stackSize}/{minRequiredStack}";
-                        color = new Vector4(1f, 0.85f, 0.2f, 1f);
-                    }
-                    else if (includeValuableUnlisted)
-                    {
-                        var uniqueCategoryThresholds = Settings.GetEnabledUniqueCategoryThresholds();
-                        var minCurrencyValue = Settings.TryGetStackableCategoryThreshold("currency", out var currencyValue) ? currencyValue : (decimal?)null;
-                        var minRitualValue = Settings.TryGetStackableCategoryThreshold("ritual", out var ritualValue) ? ritualValue : (decimal?)null;
-                        var fallbackItem = _apiService?.TryGetFallbackDeferItemCached(
-                            ritualElement.Item,
+                        matchingItem = await _apiService.GetFallbackDeferItemAsync(
+                            element.Item,
                             baseItemType,
                             itemMatchName,
                             stackSize,
                             minCurrencyValue,
                             minRitualValue,
                             uniqueCategoryThresholds);
-                        if (fallbackItem != null)
-                        {
-                            status = $"auto p{fallbackItem.Priority}";
-                            color = new Vector4(0.3f, 0.8f, 1f, 1f);
-                        }
                     }
 
-                    var rect = ritualElement.GetClientRectCache;
+                    if (matchingItem != null)
+                    {
+                        result.Add(new WantedItem(element.ItemVersion, itemMatchName, matchingItem.Priority));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    LogError($"error evaluating ritual item: {ex.Message}");
+                }
+            }
+
+            return result
+                .OrderByDescending(item => item.Priority)
+                .ToList();
+        }
+
+        #endregion
+
+        private void DrawRitualItemDebugOverlays(RitualWindow ritualWindow)
+        {
+            if (ritualWindow.Items == null) return;
+
+            var activeItems = Settings.DeferGroup.GetActiveItems();
+            var windowOffset = GameController.Window.GetWindowRectangleTimeCache.TopLeft;
+            var drawList = ImGui.GetForegroundDrawList();
+            var includeValuableUnlisted =
+                Settings.HasAnyAutomaticPricingRuleEnabled() &&
+                EnsureApiServiceAvailable();
+            var serverItems = GetServerItemsByVersion();
+
+            foreach (var element in ritualWindow.Items)
+            {
+                if (element?.Item == null)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    var status = "ignore";
+                    var color = new Vector4(0.6f, 0.6f, 0.6f, 1f);
+                    var serverItem = serverItems.GetValueOrDefault(element.ItemVersion);
+                    var stateLabel = serverItem?.State switch
+                    {
+                        RitualServerDataItemState.Deferred => "deferred",
+                        RitualServerDataItemState.DeferredBefore => "existing",
+                        RitualServerDataItemState.DeferredLastChance => "last chance",
+                        _ => null
+                    };
+
+                    var matchingItem = FindMatchingRuleCached(element.Item, activeItems, includeValuableUnlisted, out _, out var ruleStatus);
+                    int? priority = matchingItem?.Priority ??
+                                    (Settings.DeferExistingItems.Value && IsExisting(serverItem) ? ExistingItemPriority : null);
+                    if (priority != null)
+                    {
+                        if (serverItem?.State == RitualServerDataItemState.Deferred)
+                        {
+                            status = $"deferred p{priority}";
+                            color = new Vector4(0.2f, 0.6f, 0.2f, 1f);
+                        }
+                        else if (ShouldDeferItem(serverItem))
+                        {
+                            var action = serverItem?.State switch
+                            {
+                                RitualServerDataItemState.DeferredBefore => "re-defer",
+                                RitualServerDataItemState.DeferredLastChance => "last chance",
+                                _ => "defer"
+                            };
+                            status = $"{action} p{priority}";
+                            color = new Vector4(0.2f, 1f, 0.2f, 1f);
+                        }
+                        else if (serverItem?.IsSelected == true)
+                        {
+                            status = $"selected p{priority}";
+                            color = new Vector4(0.2f, 1f, 0.2f, 1f);
+                        }
+                        else
+                        {
+                            status = $"pickup p{priority} ({stateLabel})";
+                            color = new Vector4(1f, 0.5f, 0.1f, 1f);
+                        }
+                    }
+                    else if (ruleStatus != null)
+                    {
+                        status = ruleStatus;
+                        color = ruleStatus == "unknown base"
+                            ? new Vector4(1f, 0.2f, 0.2f, 1f)
+                            : new Vector4(1f, 0.85f, 0.2f, 1f);
+                    }
+                    else if (stateLabel != null)
+                    {
+                        status = stateLabel;
+                    }
+
+                    var rect = element.GetClientRectCache;
                     var topLeft = rect.TopLeft + windowOffset;
                     var bottomRight = rect.BottomRight + windowOffset;
                     var colorU32 = ImGui.ColorConvertFloat4ToU32(color);
 
-                    drawList.AddRect(topLeft, bottomRight, colorU32, 0f, ImDrawFlags.None, DebugBorderThickness);
+                    drawList.AddRect(topLeft, bottomRight, colorU32, 0f, DebugBorderThickness, ImDrawFlags.None);
                     drawList.AddText(new Vector2(topLeft.X, topLeft.Y - 16f), colorU32, status);
                 }
                 catch (Exception ex)
@@ -354,207 +677,65 @@ namespace RitualHelper
             return StaticRandom.Next(Settings.RandomDelay);
         }
 
-        private Element? GetDeferringElement()
+        private async Task<bool> WaitFor(Func<bool> condition, int timeoutMs = StateChangeTimeoutMs)
         {
-            var ritualWindow = GameController.IngameState.IngameUi.RitualWindow;
-            if (ritualWindow?.Children == null) return null;
-
-            foreach (var element in ritualWindow.Children)
+            var timeoutAt = DateTime.Now.AddMilliseconds(timeoutMs);
+            while (DateTime.Now < timeoutAt)
             {
-                if (element?.Children == null) continue;
-                
-                foreach (var subElement in element.Children)
+                if (condition())
                 {
-                    if (subElement?.Text == "defer item")
-                    {
-                        return subElement;
-                    }
+                    return true;
                 }
+
+                await Task.Delay(25);
             }
 
-            return null;
+            return condition();
         }
 
-
-        private Element? GetCancelElement()
-        {
-            var ritualWindow = GameController.IngameState.IngameUi.RitualWindow;
-            if (ritualWindow?.Children == null) return null;
-
-            foreach (var element in ritualWindow.Children)
-            {
-                if (element?.Children == null) continue;
-                
-                foreach (var subElement in element.Children)
-                {
-                    if (subElement?.Text == "cancel")
-                    {
-                        return subElement;
-                    }
-                }
-            }
-
-            return null;
-        }
-
-        private Element? GetConfirmElement()
-        {
-            var ritualWindow = GameController.IngameState.IngameUi.RitualWindow;
-            if (ritualWindow?.Children == null) return null;
-
-            return FindElementWithConfirmText(ritualWindow);
-        }
-
-        private Element? FindElementWithConfirmText(Element parentElement)
-        {
-            if (parentElement?.Children == null) return null;
-
-            foreach (var element in parentElement.Children)
-            {
-                // check if this element has "confirm" text
-                if (!string.IsNullOrEmpty(element.Text) && 
-                    element.Text.ToLower().Contains("confirm"))
-                {
-                    return element;
-                }
-
-                // recursively search children
-                var result = FindElementWithConfirmText(element);
-                if (result != null)
-                {
-                    return result;
-                }
-            }
-
-            return null;
-        }
-
-        private Element? GetRerollElement()
-        {
-            var ritualWindow = GameController.IngameState.IngameUi.RitualWindow;
-            if (ritualWindow?.Children == null) return null;
-
-            return FindElementWithRerollTooltip(ritualWindow);
-        }
-
-        private Element? GetStartDeferringElement()
-        {
-            var ritualWindow = GameController.IngameState.IngameUi.RitualWindow;
-            if (ritualWindow?.Children == null) return null;
-
-            return FindElementWithDeferTooltip(ritualWindow);
-        }
-
-        private Element? FindElementWithRerollTooltip(Element parentElement)
-        {
-            if (parentElement?.Children == null) return null;
-
-            foreach (var element in parentElement.Children)
-            {
-                // check if this element has a tooltip containing "reroll"
-                if (element.Tooltip != null && 
-                    !string.IsNullOrEmpty(element.Tooltip.Text) &&
-                    element.Tooltip.Text.ToLower().Contains("reroll"))
-                {
-                    return element;
-                }
-
-                // recursively search children
-                var result = FindElementWithRerollTooltip(element);
-                if (result != null)
-                {
-                    return result;
-                }
-            }
-
-            return null;
-        }
-
-        private Element? FindElementWithDeferTooltip(Element parentElement)
-        {
-            if (parentElement?.Children == null) return null;
-
-            foreach (var element in parentElement.Children)
-            {
-                if (element.Tooltip != null &&
-                    !string.IsNullOrEmpty(element.Tooltip.Text) &&
-                    element.Tooltip.Text.ToLower().Contains("defer that item"))
-                {
-                    return element;
-                }
-
-                var result = FindElementWithDeferTooltip(element);
-                if (result != null)
-                {
-                    return result;
-                }
-            }
-
-            return null;
-        }
-
-
+        private bool IsDeferring => RitualWindow?.IsDeferring == true;
 
         private async Task<bool> EnterDeferringPhase()
         {
-            if (GetDeferringElement() != null)
+            for (var attempt = 0; attempt < 5 && !IsDeferring; attempt++)
             {
-                return true;
-            }
-
-            for (var attempt = 0; attempt < 5; attempt++)
-            {
-                var startDeferringElement = GetStartDeferringElement();
-                if (startDeferringElement == null)
+                var deferToggle = RitualWindow?.DeferToggle;
+                if (deferToggle?.IsVisible != true)
                 {
                     await Task.Delay(50);
                     continue;
                 }
 
-                await ClickElement(startDeferringElement);
-
-                var timeoutAt = DateTime.Now.AddMilliseconds(250);
-                while (DateTime.Now < timeoutAt)
+                await ClickElement(deferToggle);
+                if (await WaitFor(() => IsDeferring, 250))
                 {
-                    if (GetDeferringElement() != null)
-                    {
-                        return true;
-                    }
-
-                    await Task.Delay(25);
+                    return true;
                 }
 
                 await Task.Delay(Settings.ActionDelay + RandomDelay());
             }
 
-            return GetDeferringElement() != null;
+            return IsDeferring;
         }
 
-        private async Task CompleteDeferringPhase()
+        // clicks 'defer item', which commits every selected item and leaves defer mode
+        private async Task CommitDeferringPhase()
         {
-            var attempts = 0;
-            while (GetDeferringElement() != null && attempts < 10)
+            for (var attempt = 0; attempt < 5 && IsDeferring; attempt++)
             {
-                var deferringElement = GetDeferringElement();
-                if (deferringElement == null)
+                var primaryButton = RitualWindow?.PrimaryActionButton;
+                if (primaryButton?.IsVisible != true)
                 {
-                    break;
+                    await Task.Delay(50);
+                    continue;
                 }
 
-                await ClickElement(deferringElement);
-
-                var timeoutAt = DateTime.Now.AddMilliseconds(250);
-                while (DateTime.Now < timeoutAt)
+                await ClickElement(primaryButton);
+                if (await WaitFor(() => !IsDeferring))
                 {
-                    if (GetDeferringElement() == null)
-                    {
-                        return;
-                    }
-
-                    await Task.Delay(25);
+                    return;
                 }
 
-                attempts++;
                 await Task.Delay(Settings.ActionDelay + RandomDelay());
             }
         }
@@ -573,53 +754,64 @@ namespace RitualHelper
                     await Task.Delay(10);
                 }
 
-                // clear previously deferred items list
-                _deferredItems.Clear();
                 await Task.Delay(StartActionDelayMs);
-                var includeValuableUnlisted = Settings.HasAnyAutomaticPricingRuleEnabled();
-                
-                var hasActiveItems = Settings.DeferGroup.GetActiveItems().Any();
-                if (includeValuableUnlisted)
+                if (Settings.HasAnyAutomaticPricingRuleEnabled())
                 {
                     EnsureApiServiceAvailable();
                 }
-                
-                if (Settings.DeferExistingItems || hasActiveItems || includeValuableUnlisted)
+
+                var wantedItems = await CollectWantedItemsAsync();
+                AddExistingItems(wantedItems);
+                wantedItems = wantedItems.OrderByDescending(item => item.Priority).ToList();
+                var serverItems = GetServerItemsByVersion();
+                // highest priority first; within a priority, last-chance items before everything else, since
+                // they are gone for good if tribute runs out before they are deferred
+                var itemsToDefer = wantedItems
+                    .Where(item => ShouldDeferItem(serverItems.GetValueOrDefault(item.Version)))
+                    .OrderByDescending(item => item.Priority)
+                    .ThenByDescending(item => IsLastChance(serverItems.GetValueOrDefault(item.Version)))
+                    .ToList();
+
+                if (itemsToDefer.Any() && !MoveCancellationRequested)
                 {
-                    var deferringPhaseReady = await EnterDeferringPhase();
-                    if (!deferringPhaseReady)
+                    if (!await EnterDeferringPhase())
                     {
                         LogError("failed to enter deferring phase");
                         return;
                     }
+
+                    await SelectItemsForDeferring(itemsToDefer);
                 }
 
-                if (hasActiveItems || includeValuableUnlisted)
+                if (MoveCancellationRequested)
                 {
-                    await DeferItemsByPriority();
+                    return;
                 }
 
-                if (GetDeferringElement() != null)
+                if (!Settings.AutoConfirm.Value)
                 {
-                    await CompleteDeferringPhase();
+                    // leave the selection open so it can be reviewed and committed by hand
+                    return;
                 }
 
-                // auto confirm if enabled
-                if (Settings.AutoConfirm.Value)
+                if (IsDeferring)
                 {
-                    await AutoConfirm();
-                    
-                    // auto pickup if both auto confirm and auto pickup are enabled
-                    if (Settings.AutoPickup.Value)
+                    await CommitDeferringPhase();
+                    if (IsDeferring)
                     {
-                        await AutoPickup();
+                        LogError("failed to commit deferred items");
+                        return;
                     }
-                    
-                    // auto reroll if enabled (only works with auto confirm)
-                    if (Settings.AutoReroll.Value)
-                    {
-                        await AutoReroll();
-                    }
+                }
+
+                if (Settings.AutoPickup.Value)
+                {
+                    await AutoPickup(wantedItems);
+                }
+
+                if (Settings.AutoReroll.Value && !MoveCancellationRequested)
+                {
+                    await AutoReroll();
                 }
             }
             catch (Exception ex)
@@ -628,109 +820,45 @@ namespace RitualHelper
             }
             finally
             {
-                // clear deferred items list and restore mouse position
-                _deferredItems.Clear();
                 await RestoreMousePosition();
                 Interlocked.Exchange(ref _isDeferRunning, 0);
             }
         }
 
-        private async Task DeferItemsByPriority()
+        private async Task SelectItemsForDeferring(IEnumerable<WantedItem> itemsToDefer)
         {
-            var activeItems = Settings.DeferGroup.GetActiveItems();
-            var includeValuableUnlisted =
-                Settings.HasAnyAutomaticPricingRuleEnabled() &&
-                EnsureApiServiceAvailable();
-            var uniqueCategoryThresholds = Settings.GetEnabledUniqueCategoryThresholds();
-            var minCurrencyValue = Settings.TryGetStackableCategoryThreshold("currency", out var currencyValue) ? currencyValue : (decimal?)null;
-            var minRitualValue = Settings.TryGetStackableCategoryThreshold("ritual", out var ritualValue) ? ritualValue : (decimal?)null;
-            if (!activeItems.Any() && !includeValuableUnlisted) return;
-
-            var ritualWindow = GameController.IngameState.IngameUi.RitualWindow;
-            if (ritualWindow?.Items == null) return;
-
-            // create a list of items to defer with their priorities
-            var itemsToDefer = new List<(Element element, int priority, bool isExisting)>();
-
-            foreach (var element in ritualWindow.Items)
+            foreach (var wanted in itemsToDefer)
             {
-                if (MoveCancellationRequested) break;
-
-                try
-                {
-                    var baseItemType = GameController.Files.BaseItemTypes.Translate(element.Item.Metadata);
-                    if (baseItemType == null)
-                    {
-                        LogError($"unable to resolve base item type for metadata '{element.Item.Metadata}'");
-                        continue;
-                    }
-
-                    var itemMatchName = GetItemMatchName(element.Item, baseItemType.BaseName);
-                    var stackSize = element.Item.GetComponent<Stack>()?.Size ?? 1;
-                    var matchingStackCandidates = activeItems
-                        .Where(item => item.Enabled &&
-                                       !string.IsNullOrEmpty(item.Name) &&
-                                       itemMatchName.Contains(item.Name, StringComparison.OrdinalIgnoreCase) &&
-                                       (item.MinStackSize > 1 ||
-                                        itemMatchName.Contains("Chaos Orb", StringComparison.OrdinalIgnoreCase)))
-                        .ToList();
-
-                    var matchingItem = activeItems.FirstOrDefault(item => item.ShouldDefer(itemMatchName, stackSize));
-                    if (matchingItem == null && includeValuableUnlisted && _apiService != null)
-                    {
-                        matchingItem = await _apiService.GetFallbackDeferItemAsync(
-                            element.Item,
-                            baseItemType,
-                            itemMatchName,
-                            stackSize,
-                            minCurrencyValue,
-                            minRitualValue,
-                            uniqueCategoryThresholds);
-                    }
-
-                    if (matchingItem != null)
-                    {
-                        var isAlreadyDeferred = element?.Children?.Count >= 3;
-                        
-                        // add new items, or existing items if the setting is enabled
-                        if (!isAlreadyDeferred || Settings.DeferExistingItems)
-                        {
-                            itemsToDefer.Add((element!, matchingItem.Priority, isAlreadyDeferred));
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    LogError($"error evaluating item for priority defer: {ex.Message}");
-                }
-            }
-
-            // sort by priority (highest first) then by whether it's existing (new items first)
-            var sortedItems = itemsToDefer
-                .OrderByDescending(x => x.priority)
-                .ThenBy(x => x.isExisting)
-                .ToList();
-
-            // defer items in priority order
-            foreach (var (element, priority, isExisting) in sortedItems)
-            {
-                if (MoveCancellationRequested) 
+                if (MoveCancellationRequested || !IsDeferring)
                 {
                     break;
                 }
 
                 try
                 {
+                    var element = FindItemElement(wanted.Version);
+                    if (element == null)
+                    {
+                        continue;
+                    }
+
                     await ClickElement(element);
-                    
-                    // track deferred item for potential auto pickup
-                    _deferredItems.Add(element);
-                    
+
+                    // the game rejects some items (e.g. "too cheap to defer again"); they stay unselected and are
+                    // picked up later by auto pickup instead
+                    var selected = await WaitFor(
+                        () => GetServerItemsByVersion().GetValueOrDefault(wanted.Version)?.IsSelected != false,
+                        500);
+                    if (!selected)
+                    {
+                        LogMessage($"could not defer '{wanted.Name}': {RitualWindow?.StatusText}");
+                    }
+
                     await Task.Delay(Settings.ActionDelay + RandomDelay());
                 }
                 catch (Exception ex)
                 {
-                    LogError($"error clicking item with priority {priority}: {ex.Message}");
+                    LogError($"error selecting '{wanted.Name}' for deferring: {ex.Message}");
                 }
             }
         }
@@ -866,7 +994,7 @@ namespace RitualHelper
             var cursorPos = Input.MousePosition;
             var windowOffset = GameController.Window.GetWindowRectangleTimeCache.TopLeft;
             var relativeCursorPos = new Vector2(cursorPos.X - windowOffset.X, cursorPos.Y - windowOffset.Y);
-            
+
             var isHovered = buttonRect.Contains(relativeCursorPos);
             if (!isHovered)
             {
@@ -876,7 +1004,7 @@ namespace RitualHelper
 
             var isPressed = Control.MouseButtons == MouseButtons.Left;
             _mouseStateForRect[buttonRect] = isPressed;
-            
+
             // button press detected on transition from not pressed to pressed
             return isPressed && prevState == false;
         }
@@ -905,7 +1033,7 @@ namespace RitualHelper
                 LogError("attempted to click null element");
                 return;
             }
-            
+
             try
             {
                 // capture original mouse position on first click
@@ -914,7 +1042,7 @@ namespace RitualHelper
                     _originalMousePosition = Input.MousePosition;
                 }
 
-                var position = element.GetClientRectCache.Center + 
+                var position = element.GetClientRectCache.Center +
                               GameController.Window.GetWindowRectangleTimeCache.TopLeft;
                 Input.SetCursorPos(position);
                 await Task.Delay(Settings.ActionDelay + RandomDelay());
@@ -934,14 +1062,19 @@ namespace RitualHelper
                 LogError("attempted to ctrl+click null element");
                 return;
             }
-            
+
             try
             {
-                var position = element.GetClientRectCache.Center + 
+                if (!_originalMousePosition.HasValue)
+                {
+                    _originalMousePosition = Input.MousePosition;
+                }
+
+                var position = element.GetClientRectCache.Center +
                               GameController.Window.GetWindowRectangleTimeCache.TopLeft;
                 Input.SetCursorPos(position);
                 await Task.Delay(Settings.ActionDelay + RandomDelay());
-                
+
                 // hold ctrl and click
                 Input.KeyDown(Keys.LControlKey);
                 await Task.Delay(Settings.ActionDelay + RandomDelay());
@@ -951,60 +1084,61 @@ namespace RitualHelper
             }
             catch (Exception ex)
             {
+                Input.KeyUp(Keys.LControlKey);
                 LogError($"error ctrl+clicking element: {ex.Message}");
             }
         }
 
-        private async Task AutoConfirm()
+        // buys wanted items that are not deferred: ones the game refused to defer again (or that tribute ran out
+        // for), and existing items when 'Defer existing items' is off. Successfully deferred items are left alone.
+        private async Task AutoPickup(IReadOnlyCollection<WantedItem> wantedItems)
         {
             try
             {
-                // wait a moment for the UI to update after deferring
-                await Task.Delay(Settings.ActionDelay + RandomDelay());
-                
-                var confirmElement = GetConfirmElement();
-                if (confirmElement != null)
-                {
-                    await ClickElement(confirmElement);
-                    await Task.Delay(Settings.ActionDelay + RandomDelay());
-                }
-            }
-            catch (Exception ex)
-            {
-                LogError($"error during auto confirm: {ex.Message}");
-            }
-        }
-
-        private async Task AutoPickup()
-        {
-            try
-            {
-                if (_deferredItems.Count == 0)
+                if (wantedItems.Count == 0)
                 {
                     return;
                 }
-                
-                // wait a moment for the UI to update after confirming
+
+                // wait a moment for the server state to update after committing
                 await Task.Delay(Settings.ActionDelay + RandomDelay());
-                
-                var successfulPickups = 0;
-                
-                foreach (var item in _deferredItems)
+
+                foreach (var wanted in wantedItems)
                 {
                     if (MoveCancellationRequested)
                     {
                         break;
                     }
-                    
+
+                    var serverItem = GetServerItemsByVersion().GetValueOrDefault(wanted.Version);
+                    if (serverItem == null || serverItem.State == RitualServerDataItemState.Deferred)
+                    {
+                        continue;
+                    }
+
+                    var tribute = GetTribute();
+                    if (serverItem.Price > tribute)
+                    {
+                        LogMessage($"not enough tribute to pick up '{wanted.Name}' ({serverItem.Price} > {tribute})");
+                        continue;
+                    }
+
+                    // re-resolve the element: the window can re-layout after each purchase
+                    var element = FindItemElement(wanted.Version);
+                    if (element == null)
+                    {
+                        continue;
+                    }
+
                     try
                     {
-                        await CtrlClickElement(item);
-                        successfulPickups++;
+                        await CtrlClickElement(element);
+                        await WaitFor(() => FindItemElement(wanted.Version) == null, 500);
                         await Task.Delay(Settings.ActionDelay + RandomDelay());
                     }
                     catch (Exception ex)
                     {
-                        LogError($"error during auto pickup of item: {ex.Message}");
+                        LogError($"error during auto pickup of '{wanted.Name}': {ex.Message}");
                     }
                 }
             }
@@ -1020,9 +1154,9 @@ namespace RitualHelper
             {
                 // wait a moment for the UI to update
                 await Task.Delay(Settings.ActionDelay + RandomDelay());
-                
-                var rerollElement = GetRerollElement();
-                if (rerollElement != null)
+
+                var rerollElement = RitualWindow?.RerollButton;
+                if (rerollElement?.IsVisible == true)
                 {
                     await ClickElement(rerollElement);
                     await Task.Delay(Settings.ActionDelay + RandomDelay());
